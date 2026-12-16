@@ -17,25 +17,33 @@ function makelet(v::Var)
     :($ex=$ex)
 end
 
+# Enable explicit hygiene (`Expr(:hygienic-scope / :escape)`) on Julia 1.13+
+@static if VERSION >= v"1.13"
+    _macroexpand(module_, ex) = macroexpand(module_, ex; legacyscope=false)
+else
+    _macroexpand(module_, ex) = macroexpand(module_, ex)
+end
+
 # Wrap `closure_expression` in a `let` block to improve efficiency.
 function wrap_closure(module_, closure_expression)
-    ex = macroexpand(module_, closure_expression)
+    ex = _macroexpand(module_, closure_expression)
     if isexpr(ex, :error)
         # There was an error in macroexpand - just return the original
         # expression so that the user gets a comprehensible error message.
         return closure_expression
+    end
+    # The closure itself may be produced by a macro or escaped
+    num_esc = 0
+    while isexpr(ex, :escape) || isexpr(ex, Symbol("hygienic-scope"))
+        num_esc += isexpr(ex, :escape) ? 1 : -1
+        ex = ex.args[1]
     end
     if isexpr(ex, :do) && length(ex.args) >= 2 && isexpr(ex.args[2], :(->)) # do syntax
         ex = ex.args[2]
     end
     if isexpr(ex, :(->))
         args1 = ex.args[1]
-        if isa(args1, Symbol)
-            funcargs = [args1]
-        else
-            @assert isexpr(args1, :tuple)
-            funcargs = args1.args
-        end
+        funcargs = isexpr(args1, :tuple) ? args1.args : [args1]
     elseif isexpr(ex, :function)
         @assert isexpr(ex.args[1], :call)
         funcargs = ex.args[1].args[2:end]
@@ -43,10 +51,11 @@ function wrap_closure(module_, closure_expression)
         throw(ArgumentError("Argument to @closure must be a closure!  (Got $closure_expression)"))
     end
     # FIXME support type assertions and kw args
-    bound_vars = Var[Var(v,0) for v in funcargs]
+    bound_vars = Var[]
+    find_var_uses_lhs!(Var[], bound_vars, funcargs, num_esc)
     @assert isa(ex.args[2], Expr) && ex.args[2].head == :block
     captured_vars = Var[]
-    find_var_uses!(captured_vars, bound_vars, ex.args[2], 0)
+    find_var_uses!(captured_vars, bound_vars, ex.args[2], num_esc)
     quote
         let $(map(makelet, captured_vars)...)
             $closure_expression
@@ -95,8 +104,12 @@ end
 #
 # With works with the surface syntax so it unfortunately has to reproduce some
 # of the lowering logic (and consequently likely has bugs!)
+#
+# Symbols inside an `Expr(:hygienic-scope)` (from a nested macro) that are not
+# escaped back out (`num_esc < 0`) are hygienic to that macro: never captured.
 function find_var_uses!(varlist, bound_vars, ex, num_esc)
     if isa(ex, Symbol)
+        num_esc < 0 && return varlist
         var = Var(ex,num_esc)
         if !(var in bound_vars)
             var ∈ varlist || push!(varlist, var)
@@ -143,6 +156,8 @@ function find_var_uses!(varlist, bound_vars, ex, num_esc)
             # expression. See https://github.com/JuliaLang/julia/issues/23221
             # for additional pain and gnashing of teeth ;-)
             find_var_uses!(varlist, bound_vars, ex.args[1], num_esc+1)
+        elseif ex.head == Symbol("hygienic-scope")
+            find_var_uses!(varlist, bound_vars, ex.args[1], num_esc-1)
         else
             find_var_uses!(varlist, bound_vars, ex.args, num_esc)
         end
@@ -162,6 +177,10 @@ function find_var_uses_lhs!(varlist, bound_vars, ex, num_esc)
     elseif isa(ex, Expr)
         if ex.head == :tuple
             find_var_uses_lhs!(varlist, bound_vars, ex.args, num_esc)
+        elseif ex.head == :escape
+            find_var_uses_lhs!(varlist, bound_vars, ex.args[1], num_esc+1)
+        elseif ex.head == Symbol("hygienic-scope")
+            find_var_uses_lhs!(varlist, bound_vars, ex.args[1], num_esc-1)
         elseif ex.head == :(::)
             find_var_uses!(varlist, bound_vars, ex.args[2], num_esc)
             find_var_uses_lhs!(varlist, bound_vars, ex.args[1], num_esc)

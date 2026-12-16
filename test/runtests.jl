@@ -50,6 +50,29 @@ macro nested_closure(ex)
     end
 end
 
+const offset = 100
+macro add_offset(ex)
+    quote
+        local tmp = $(esc(ex))
+        tmp + offset
+    end
+end
+
+macro make_closure(y)
+    :(x -> x + $(esc(y)) + offset)
+end
+
+macro escaped(ex)
+    esc(ex)
+end
+
+macro assign(var, val)
+    quote
+        local tmp = $(esc(val))
+        $(esc(var)) = tmp
+    end
+end
+
 @testset "FastClosures" begin
 
 @testset "Basic closure tests" begin
@@ -80,6 +103,24 @@ end
     y = 10
     z = @nested_closure(y)(2)
     @test z == 12
+end
+
+@testset "Hygienic macros" begin
+    a = 1
+    tmp = 10
+    x = 20
+    @test (@closure y -> @add_offset(y + a + tmp))(2) === 113
+    @test (@closure @make_closure(x))(2) === 122
+    @test (@closure @escaped(y -> y + a))(2) === 3
+    @test (@closure y -> begin @assign(b, y + a); b end)(2) === 3
+    function test_hygiene(a)
+        if true
+        end
+        f = @closure @make_closure(a)
+        g = @closure y -> @add_offset(y + a)
+        f(2) + g(2)
+    end
+    @test @inferred(test_hygiene(1)) === 206
 end
 
 @testset "internal find_var_uses torture tests" begin
@@ -175,6 +216,14 @@ end
     @test find_var_uses(quote
         b = :(x + y)
     end) == []
+end
+
+@testset "Hygiene" begin
+    hs(body) = Expr(Symbol("hygienic-scope"), body, @__MODULE__, LineNumberNode(1))
+    @test find_var_uses(hs(:(a + b))) == []
+    @test find_var_uses(hs(:(a + $(esc(:b))))) == [:b]
+    @test find_var_uses(:($(hs(:(b = 1))); b)) == [:b]
+    @test find_var_uses(:($(hs(Expr(:(=), esc(:b), 1))); b)) == []
 end
 
 @testset "do syntax" begin
